@@ -269,8 +269,14 @@ impl Func {
         }
     }
 
-    pub(crate) fn linkage(&self) -> FuncLinkage {
+    /// Returns the linkage for this function symbol.
+    pub fn linkage(&self) -> FuncLinkage {
         (self.info & 0xFFF).into()
+    }
+
+    /// Returns the type id of this function's prototype.
+    pub fn proto_type(&self) -> u32 {
+        self.btf_type
     }
 
     pub(crate) fn set_linkage(&mut self, linkage: FuncLinkage) {
@@ -847,6 +853,16 @@ impl FuncProto {
             params,
         }
     }
+
+    /// Returns the type id of the function return type.
+    pub fn return_type(&self) -> u32 {
+        self.return_type
+    }
+
+    /// Returns the function parameter descriptors.
+    pub fn params(&self) -> &[BtfParam] {
+        &self.params
+    }
 }
 
 #[repr(u32)]
@@ -1311,6 +1327,11 @@ impl BtfType {
             BtfType::TypeTag(t) => Some(t.btf_type),
             _ => None,
         }
+    }
+
+    /// Returns the directly referenced type id for reference-like BTF kinds.
+    pub fn referenced_type(&self) -> Option<u32> {
+        self.btf_type()
     }
 
     pub(crate) fn type_info_size(&self) -> usize {

@@ -276,7 +276,8 @@ impl Btf {
         self.types.types.len() < 2
     }
 
-    pub(crate) fn types(&self) -> impl Iterator<Item = &BtfType> {
+    /// Returns an iterator over all decoded BTF types.
+    pub fn types(&self) -> impl Iterator<Item = &BtfType> {
         self.types.types.iter()
     }
 
@@ -374,7 +375,8 @@ impl Btf {
         Ok(types)
     }
 
-    pub(crate) fn string_at(&self, offset: u32) -> Result<Cow<'_, str>, BtfError> {
+    /// Resolves a BTF string table offset to a string.
+    pub fn string_at(&self, offset: u32) -> Result<Cow<'_, str>, BtfError> {
         let btf_header {
             hdr_len,
             mut str_off,
@@ -400,20 +402,149 @@ impl Btf {
         Ok(s.to_string_lossy())
     }
 
-    pub(crate) fn type_by_id(&self, type_id: u32) -> Result<&BtfType, BtfError> {
+    /// Returns the BTF type with the given type id.
+    pub fn type_by_id(&self, type_id: u32) -> Result<&BtfType, BtfError> {
         self.types.type_by_id(type_id)
     }
 
-    pub(crate) fn resolve_type(&self, root_type_id: u32) -> Result<u32, BtfError> {
+    /// Resolves typedef/qualifier chains and returns the underlying type id.
+    pub fn resolve_type(&self, root_type_id: u32) -> Result<u32, BtfError> {
         self.types.resolve_type(root_type_id)
     }
 
-    pub(crate) fn type_name(&self, ty: &BtfType) -> Result<Cow<'_, str>, BtfError> {
+    /// Resolves a BTF type's name.
+    pub fn type_name(&self, ty: &BtfType) -> Result<Cow<'_, str>, BtfError> {
         self.string_at(ty.name_offset())
+    }
+
+    /// Returns all function signatures found in this BTF as
+    /// `(function_name, return_type, params)`.
+    ///
+    /// Each parameter is represented as `(param_name, param_type)`.
+    pub fn function_signatures(
+        &self,
+    ) -> Result<Vec<(String, String, Vec<(String, String)>)>, BtfError> {
+        let mut signatures = Vec::new();
+        for ty in self.types() {
+            let BtfType::Func(func) = ty else {
+                continue;
+            };
+
+            let name = self.type_name(ty)?.into_owned();
+            if name.is_empty() {
+                continue;
+            }
+
+            let proto = match self.type_by_id(func.proto_type())? {
+                BtfType::FuncProto(proto) => proto,
+                _ => continue,
+            };
+
+            let return_type = self.format_signature_type(proto.return_type())?;
+            let mut params = Vec::with_capacity(proto.params().len());
+            for param in proto.params() {
+                let param_name = self.string_at(param.name_offset)?.into_owned();
+                let param_type = self.format_signature_type(param.btf_type)?;
+                params.push((param_name, param_type));
+            }
+            signatures.push((name, return_type, params));
+        }
+
+        Ok(signatures)
     }
 
     pub(crate) fn err_type_name(&self, ty: &BtfType) -> Option<String> {
         self.string_at(ty.name_offset()).ok().map(String::from)
+    }
+
+    fn format_signature_type(&self, root_type_id: u32) -> Result<String, BtfError> {
+        if root_type_id == 0 {
+            return Ok(String::from("void"));
+        }
+
+        let mut type_id = root_type_id;
+        let mut qualifiers: Vec<&str> = Vec::new();
+        let mut pointer_depth = 0usize;
+
+        for _ in 0..MAX_RESOLVE_DEPTH {
+            let ty = self.type_by_id(type_id)?;
+            let base = match ty {
+                BtfType::Unknown => String::from("void"),
+                BtfType::Const(_) => {
+                    qualifiers.push("const");
+                    type_id = ty.referenced_type().ok_or(BtfError::UnexpectedBtfType { type_id })?;
+                    continue;
+                }
+                BtfType::Volatile(_) => {
+                    qualifiers.push("volatile");
+                    type_id = ty.referenced_type().ok_or(BtfError::UnexpectedBtfType { type_id })?;
+                    continue;
+                }
+                BtfType::Restrict(_) => {
+                    qualifiers.push("restrict");
+                    type_id = ty.referenced_type().ok_or(BtfError::UnexpectedBtfType { type_id })?;
+                    continue;
+                }
+                BtfType::Ptr(_) => {
+                    pointer_depth += 1;
+                    type_id = ty.referenced_type().ok_or(BtfError::UnexpectedBtfType { type_id })?;
+                    continue;
+                }
+                BtfType::Typedef(_) => {
+                    let name = self.type_name(ty)?.into_owned();
+                    if name.is_empty() {
+                        type_id =
+                            ty.referenced_type().ok_or(BtfError::UnexpectedBtfType { type_id })?;
+                        continue;
+                    }
+                    name
+                }
+                BtfType::Int(_)
+                | BtfType::Float(_)
+                | BtfType::Enum(_)
+                | BtfType::Enum64(_)
+                | BtfType::Struct(_)
+                | BtfType::Union(_)
+                | BtfType::Fwd(_)
+                | BtfType::TypeTag(_)
+                | BtfType::DeclTag(_)
+                | BtfType::Var(_)
+                | BtfType::DataSec(_)
+                | BtfType::Array(_)
+                | BtfType::Func(_)
+                | BtfType::FuncProto(_) => {
+                    let name = self.type_name(ty)?.into_owned();
+                    if name.is_empty() {
+                        match ty {
+                            BtfType::Struct(_) => String::from("struct"),
+                            BtfType::Union(_) => String::from("union"),
+                            BtfType::Enum(_) => String::from("enum"),
+                            BtfType::Enum64(_) => String::from("enum64"),
+                            BtfType::Array(_) => String::from("array"),
+                            BtfType::FuncProto(_) => String::from("fn"),
+                            _ => String::from("unknown"),
+                        }
+                    } else {
+                        name
+                    }
+                }
+            };
+
+            let mut formatted = String::new();
+            if !qualifiers.is_empty() {
+                formatted.push_str(&qualifiers.join(" "));
+                formatted.push(' ');
+            }
+            formatted.push_str(&base);
+            for _ in 0..pointer_depth {
+                formatted.push('*');
+            }
+            return Ok(formatted);
+        }
+
+        Err(BtfError::MaximumTypeDepthReached {
+            type_id: root_type_id,
+        })
     }
 
     /// Returns a type id matching the type name and [BtfKind]
